@@ -1,0 +1,28 @@
+; -------------------------------------------------------------------
+;  echo.inf - read a line from the console and print it back
+; -------------------------------------------------------------------
+        .org    0x40000
+        .entry  start
+
+        .equ    SYS_PUTC, 1
+        .equ    SYS_PUTS, 2
+        .equ    SYS_GETS, 4
+
+start:
+        li      r0, prompt
+        syscall SYS_PUTS
+
+        li      r0, buf
+        li      r1, 128
+        syscall SYS_GETS                ; r0 = length
+
+        li      r0, buf
+        syscall SYS_PUTS
+        li      r0, 10
+        syscall SYS_PUTC
+
+        li      r0, 0
+        ret
+
+prompt: .asciz  "type something: "
+buf:    .space  128

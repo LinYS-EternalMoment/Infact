@@ -1,0 +1,21 @@
+; -------------------------------------------------------------------
+;  crash.inf - divide by zero on purpose
+;  shows how the kernel exception handler reports a fault
+; -------------------------------------------------------------------
+        .org    0x40000
+        .entry  start
+
+        .equ    SYS_PUTS, 2
+
+start:
+        li      r0, msg
+        syscall SYS_PUTS
+
+        li      r1, 0                   ; divisor
+        li      r0, 42
+        div     r0, r1                  ; -> exception 0, the kernel panics
+
+        li      r0, 0
+        ret
+
+msg:    .asciz  "about to divide by zero...\n"

@@ -1,0 +1,1777 @@
+; ===================================================================
+;  InFact OS kernel  --  ShowCool shell
+;  written in InFact assembly, loaded at 0x00001000
+; ===================================================================
+
+        .org    0x1000
+        .entry  start
+
+; ---------------- system call numbers ----------------
+        .equ SYS_EXIT,    0
+        .equ SYS_PUTC,    1
+        .equ SYS_PUTS,    2
+        .equ SYS_GETC,    3
+        .equ SYS_GETS,    4
+        .equ SYS_CLEAR,   5
+        .equ SYS_MILLIS,  6
+        .equ SYS_SLEEP,   7
+        .equ SYS_RAND,    8
+        .equ SYS_PUTN,    9
+        .equ SYS_COLOR,   10
+        .equ SYS_MALLOC,  11
+        .equ SYS_FREE,    12
+        .equ SYS_OPEN,    13
+        .equ SYS_READ,    14
+        .equ SYS_WRITE,   15
+        .equ SYS_CLOSE,   16
+        .equ SYS_SIZE,    17
+        .equ SYS_LIST,    18
+        .equ SYS_REMOVE,  19
+        .equ SYS_EXISTS,  20
+        .equ SYS_MONITOR, 21
+        .equ SYS_EXEC,    22
+        .equ SYS_EXCDONE, 23
+        .equ SYS_CMDS,    24
+        .equ SYS_DIAG,    25
+        .equ SYS_HIST,    26
+        .equ SYS_DATE,    27
+
+; ---------------- diagnostic kinds (SYS_DIAG) ----------------
+        .equ DIAG_UNKNOWN_CMD, 0
+        .equ DIAG_MISSING_ARG, 1
+        .equ DIAG_FILE,       2
+        .equ DIAG_BADNUM,     3
+        .equ DIAG_EXEC,       4
+        .equ DIAG_USAGE,      5
+
+; ---------------- memory map ----------------
+        .equ IVT,       0x00000040     ; exception vectors
+        .equ SI_EXC,    0x00000080     ; last exception number
+        .equ SI_EXCPC,  0x00000084     ; faulting pc
+        .equ SI_EXCAD,  0x00000088     ; faulting address
+        .equ LINEBUF,   0x00080000     ; command line
+        .equ ARGV,      0x00080200     ; argv[0..8]
+        .equ DATABUF,   0x00080400     ; file io buffer
+        .equ LINE2,     0x00082000     ; line buffer for grep
+        .equ STACKTOP,  0x00800000
+        .equ MAXLINE,   256
+
+; ===================================================================
+;  entry
+; ===================================================================
+start:
+        li      sp, STACKTOP
+
+        ; install the panic handler in every vector slot
+        li      r1, IVT
+        li      r2, exc_handler
+        li      r3, 0
+        li      r4, 16
+ivt_fill:
+        st32    [r1], r2
+        addi    r1, 4
+        addi    r3, 1
+        cmp     r3, r4
+        jlt     ivt_fill
+
+        ; tell the host which commands exist so that TAB can complete them
+        li      r0, cmdlist
+        syscall SYS_CMDS
+
+        li      r0, 15
+        syscall SYS_COLOR
+        call    banner
+
+; ===================================================================
+;  main shell loop
+; ===================================================================
+shell:
+        li      r0, 11                  ; bright cyan prompt
+        syscall SYS_COLOR
+        li      r0, str_prompt
+        call    puts
+        li      r0, 15
+        syscall SYS_COLOR
+
+        li      r0, LINEBUF
+        li      r1, MAXLINE
+        syscall SYS_GETS
+        cmpi    r0, 0
+        jlt     shell                   ; interrupted
+        jeq     shell                   ; empty line
+
+        li      r0, LINEBUF
+        call    parse_line
+        cmpi    r0, 0
+        jeq     shell
+
+        ; table driven command dispatch
+        li      r8, cmdtable
+dsp_next:
+        ld32    r0, [r8]
+        cmpi    r0, 0
+        jeq     dsp_unknown
+        ld32    r9, [r8+4]              ; handler address
+        li      r1, ARGV
+        ld32    r1, [r1]                ; argv[0]
+        call    strcmp
+        cmpi    r0, 0
+        jeq     dsp_found
+        addi    r8, 8
+        jmp     dsp_next
+dsp_found:
+        jmpr    r9
+dsp_unknown:
+        li      r1, ARGV
+        ld32    r1, [r1]                ; subject = the typed command
+        li      r2, 0
+        li      r0, DIAG_UNKNOWN_CMD
+        syscall SYS_DIAG
+        jmp     shell
+
+; ===================================================================
+;  small runtime library
+; ===================================================================
+puts:                                   ; r0 = asciiz string
+        syscall SYS_PUTS
+        ret
+
+putc:                                   ; r0 = character
+        syscall SYS_PUTC
+        ret
+
+nl:
+        li      r0, 10
+        syscall SYS_PUTC
+        ret
+
+print_dec:                              ; r0 = value
+        li      r1, 10
+        syscall SYS_PUTN
+        ret
+
+print_hex:                              ; r0 = value, prints 8 hex digits
+        push    r1
+        push    r2
+        push    r3
+        mov     r2, r0
+        li      r1, 8
+ph_loop:
+        mov     r3, r2
+        shri    r3, 28
+        andi    r3, 0xF
+        cmpi    r3, 10
+        jlt     ph_digit
+        addi    r3, 87                 ; 'a' - 10
+        jmp     ph_emit
+ph_digit:
+        addi    r3, 48                 ; '0'
+ph_emit:
+        mov     r0, r3
+        call    putc
+        shli    r2, 4
+        subi    r1, 1
+        cmpi    r1, 0
+        jne     ph_loop
+        pop     r3
+        pop     r2
+        pop     r1
+        ret
+
+hex_digit:                              ; r0 = 0..15 -> prints one hex character
+        push    r1
+        mov     r1, r0
+        cmpi    r1, 10
+        jlt     hd_dec
+        addi    r1, 87
+        jmp     hd_out
+hd_dec:
+        addi    r1, 48
+hd_out:
+        mov     r0, r1
+        call    putc
+        pop     r1
+        ret
+
+print_hex2:                             ; r0 = byte -> two hex digits
+        push    r1
+        push    r2
+        mov     r2, r0
+        shri    r0, 4
+        call    hex_digit
+        mov     r0, r2
+        andi    r0, 0xF
+        call    hex_digit
+        pop     r2
+        pop     r1
+        ret
+
+strlen:                                 ; r0 = string -> r0 = length
+        li      r1, 0
+sl_loop:
+        ld8     r2, [r0]
+        cmpi    r2, 0
+        jeq     sl_done
+        addi    r0, 1
+        addi    r1, 1
+        jmp     sl_loop
+sl_done:
+        mov     r0, r1
+        ret
+
+strcmp:                                 ; r0 = a, r1 = b -> r0 = 0 when equal
+        ld8     r2, [r0]
+        ld8     r3, [r1]
+        cmp     r2, r3
+        jne     sc_diff
+        cmpi    r2, 0
+        jeq     sc_equal
+        addi    r0, 1
+        addi    r1, 1
+        jmp     strcmp
+sc_diff:
+        sub     r2, r3
+        mov     r0, r2
+        ret
+sc_equal:
+        li      r0, 0
+        ret
+
+strstr:                                 ; r0 = haystack, r1 = needle -> r0 = match or 0
+        push    r2
+        push    r3
+        push    r4
+        push    r5
+        mov     r2, r0                  ; haystack cursor
+        mov     r5, r1                  ; needle
+ss_outer:
+        ld8     r3, [r2]
+        cmpi    r3, 0
+        jeq     ss_none
+        mov     r4, r2                  ; candidate position
+        mov     r1, r5
+ss_inner:
+        ld8     r3, [r1]
+        cmpi    r3, 0
+        jeq     ss_found
+        ld8     r0, [r4]
+        cmp     r0, r3
+        jne     ss_next
+        addi    r4, 1
+        addi    r1, 1
+        jmp     ss_inner
+ss_next:
+        addi    r2, 1
+        jmp     ss_outer
+ss_found:
+        mov     r0, r2
+        jmp     ss_done
+ss_none:
+        li      r0, 0
+ss_done:
+        pop     r5
+        pop     r4
+        pop     r3
+        pop     r2
+        ret
+
+parse_line:                             ; r0 = buffer -> r0 = argc, fills ARGV
+        li      r8, ARGV
+        li      r9, 0                  ; argc
+        mov     r10, r0                ; cursor
+pl_skip:
+        ld8     r1, [r10]
+        cmpi    r1, 32
+        jeq     pl_skip_next
+        cmpi    r1, 9
+        jeq     pl_skip_next
+        cmpi    r1, 13
+        jeq     pl_skip_next
+        jmp     pl_tok
+pl_skip_next:
+        addi    r10, 1
+        jmp     pl_skip
+pl_tok:
+        ld8     r1, [r10]
+        cmpi    r1, 0
+        jeq     pl_done
+        st32    [r8], r10
+        addi    r8, 4
+        addi    r9, 1
+pl_end:
+        ld8     r1, [r10]
+        cmpi    r1, 0
+        jeq     pl_done                ; end of the line
+        cmpi    r1, 32
+        jeq     pl_term
+        cmpi    r1, 9
+        jeq     pl_term
+        cmpi    r1, 13
+        jeq     pl_term
+        addi    r10, 1
+        jmp     pl_end
+pl_term:
+        li      r1, 0
+        st8     [r10], r1              ; terminate the token in place
+        addi    r10, 1                 ; step over the terminator
+        cmpi    r9, 8
+        jge     pl_done
+        jmp     pl_skip
+pl_done:
+        li      r1, 0
+        st32    [r8], r1
+        mov     r0, r9
+        ret
+
+is_num:                                 ; r0 = string -> r0 = 1 when it is a number
+        ld8     r1, [r0]
+        cmpi    r1, 0
+        jeq     in_bad
+        li      r2, 10                 ; base
+        cmpi    r1, 48                 ; '0'
+        jne     in_loop
+        ld8     r1, [r0+1]
+        cmpi    r1, 120                ; 'x'
+        jne     in_loop
+        addi    r0, 2
+        li      r2, 16
+in_loop:
+        li      r3, 0                  ; digits seen
+in_next:
+        ld8     r1, [r0]
+        cmpi    r1, 0
+        jeq     in_end
+        cmpi    r1, 48
+        jlt     in_bad
+        cmpi    r1, 58
+        jlt     in_digit
+        cmpi    r2, 16
+        jne     in_bad
+        cmpi    r1, 97                 ; 'a'
+        jlt     in_upper
+        cmpi    r1, 103                ; 'g'
+        jge     in_bad
+        jmp     in_digit
+in_upper:
+        cmpi    r1, 65                 ; 'A'
+        jlt     in_bad
+        cmpi    r1, 71                 ; 'G'
+        jge     in_bad
+in_digit:
+        addi    r3, 1
+        addi    r0, 1
+        jmp     in_next
+in_end:
+        cmpi    r3, 0
+        jeq     in_bad
+        li      r0, 1
+        ret
+in_bad:
+        li      r0, 0
+        ret
+
+parse_num:                              ; r0 = string -> r0 = value (0x / decimal)
+        li      r2, 0                  ; accumulator
+        li      r3, 10                 ; base
+        ld8     r1, [r0]
+        cmpi    r1, 48                 ; '0'
+        jne     pn_loop
+        ld8     r1, [r0+1]
+        cmpi    r1, 120                ; 'x'
+        jne     pn_loop
+        addi    r0, 2
+        li      r3, 16
+pn_loop:
+        ld8     r1, [r0]
+        cmpi    r1, 0
+        jeq     pn_done
+        cmpi    r1, 48
+        jlt     pn_done
+        cmpi    r1, 58
+        jlt     pn_dec
+        cmpi    r1, 97                 ; 'a'
+        jlt     pn_upper
+        cmpi    r1, 103                ; 'g'
+        jge     pn_done
+        subi    r1, 87
+        jmp     pn_add
+pn_upper:
+        cmpi    r1, 65
+        jlt     pn_done
+        cmpi    r1, 71
+        jge     pn_done
+        subi    r1, 55
+pn_dec:
+        cmpi    r1, 48
+        jlt     pn_done
+        subi    r1, 48
+pn_add:
+        cmp     r1, r3
+        jge     pn_done
+        mul     r2, r3
+        add     r2, r1
+        addi    r0, 1
+        jmp     pn_loop
+pn_done:
+        mov     r0, r2
+        ret
+
+; -------------------------------------------------------------------
+;  diagnostics: every error goes through the host so that it is printed
+;  in colour together with a hint
+; -------------------------------------------------------------------
+need_arg:                               ; r0 = usage string
+        push    r1
+        push    r2
+        mov     r2, r0                  ; detail = usage
+        li      r1, ARGV
+        ld32    r1, [r1]               ; subject = argv[0]
+        li      r0, DIAG_MISSING_ARG
+        syscall SYS_DIAG
+        pop     r2
+        pop     r1
+        jmp     shell
+
+file_err:                               ; r1 = path
+        push    r0
+        push    r2
+        li      r2, 0
+        li      r0, DIAG_FILE
+        syscall SYS_DIAG
+        pop     r2
+        pop     r0
+        jmp     shell
+
+fail_arg1:                              ; argv[1] could not be accessed
+        li      r1, ARGV
+        ld32    r1, [r1+4]
+        jmp     file_err
+
+fail_arg2:                              ; argv[2] could not be accessed
+        li      r1, ARGV
+        ld32    r1, [r1+8]
+        jmp     file_err
+
+bad_num1:                               ; r0 = what argv[1] was used for
+        push    r1
+        push    r2
+        mov     r2, r0
+        li      r1, ARGV
+        ld32    r1, [r1+4]
+        li      r0, DIAG_BADNUM
+        syscall SYS_DIAG
+        pop     r2
+        pop     r1
+        jmp     shell
+
+bad_num2:                               ; r0 = what argv[2] was used for
+        push    r1
+        push    r2
+        mov     r2, r0
+        li      r1, ARGV
+        ld32    r1, [r1+8]
+        li      r0, DIAG_BADNUM
+        syscall SYS_DIAG
+        pop     r2
+        pop     r1
+        jmp     shell
+
+bad_num3:                               ; r0 = what argv[3] was used for
+        push    r1
+        push    r2
+        mov     r2, r0
+        li      r1, ARGV
+        ld32    r1, [r1+12]
+        li      r0, DIAG_BADNUM
+        syscall SYS_DIAG
+        pop     r2
+        pop     r1
+        jmp     shell
+
+usage_err:                              ; r0 = message, r1 = usage string
+        push    r1
+        push    r2
+        mov     r2, r1                  ; detail = usage
+        mov     r1, r0                  ; subject = message
+        li      r0, DIAG_USAGE
+        syscall SYS_DIAG
+        pop     r2
+        pop     r1
+        jmp     shell
+
+; r1 = context string -> r0 = value of argv[1]; r1 = 0 when argv[1] is missing.
+; An invalid number is reported and never returns.
+arg1_num:
+        push    r4
+        mov     r4, r1                  ; is_num clobbers r1..r3, keep the context in r4
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     an_missing
+        call    is_num
+        cmpi    r0, 0
+        jeq     an_bad
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        call    parse_num
+        li      r1, 1                   ; success marker
+        pop     r4
+        ret
+an_missing:
+        li      r0, 0
+        li      r1, 0
+        pop     r4
+        ret
+an_bad:
+        mov     r0, r4
+        pop     r4
+        jmp     bad_num1
+
+banner:
+        li      r0, str_banner
+        call    puts
+        ret
+
+; ===================================================================
+;  exception handler
+; ===================================================================
+exc_handler:
+        li      r0, 12
+        syscall SYS_COLOR
+        li      r0, str_panic
+        call    puts
+        li      r1, SI_EXC
+        ld32    r0, [r1]
+        call    print_dec
+        li      r0, str_lparen
+        call    puts
+        li      r1, SI_EXC
+        ld32    r0, [r1]
+        call    print_exc_name
+        li      r0, str_rparen
+        call    puts
+        li      r0, str_at
+        call    puts
+        li      r1, SI_EXCPC
+        ld32    r0, [r1]
+        call    print_hex
+        li      r0, str_addr
+        call    puts
+        li      r1, SI_EXCAD
+        ld32    r0, [r1]
+        call    print_hex
+        call    nl
+        li      r0, str_panic_hint
+        call    puts
+        li      r0, 15
+        syscall SYS_COLOR
+        syscall SYS_EXCDONE              ; re-arm the vectors
+        jmp     shell
+
+print_exc_name:                         ; r0 = exception number
+        push    r1
+        push    r2
+        cmpi    r0, 4
+        jge     pen_unknown
+        li      r1, exc_names
+        shli    r0, 2
+        add     r1, r0
+        ld32    r0, [r1]
+        call    puts
+        jmp     pen_done
+pen_unknown:
+        li      r0, str_unknown_exc
+        call    puts
+pen_done:
+        pop     r2
+        pop     r1
+        ret
+
+; ===================================================================
+;  commands
+; ===================================================================
+do_help:
+        li      r0, str_help
+        call    puts
+        jmp     shell
+
+do_echo:
+        li      r8, ARGV
+        addi    r8, 4                  ; &argv[1]
+        li      r9, 0                  ; words printed
+echo_loop:
+        ld32    r0, [r8]
+        cmpi    r0, 0
+        jeq     echo_done
+        cmpi    r9, 0
+        jeq     echo_word
+        li      r0, 32
+        call    putc
+echo_word:
+        ld32    r0, [r8]
+        call    puts
+        addi    r8, 4
+        addi    r9, 1
+        jmp     echo_loop
+echo_done:
+        call    nl
+        jmp     shell
+
+do_ver:
+        li      r0, str_ver
+        call    puts
+        jmp     shell
+
+do_clear:
+        syscall SYS_CLEAR
+        jmp     shell
+
+do_banner:
+        call    banner
+        jmp     shell
+
+do_mem:
+        li      r0, str_mem
+        call    puts
+        jmp     shell
+
+do_sysinfo:
+        li      r0, str_ver
+        call    puts
+        li      r0, str_uptime_label
+        call    puts
+        syscall SYS_MILLIS
+        li      r1, 1000
+        div     r0, r1
+        call    print_dec
+        li      r0, str_seconds
+        call    puts
+        li      r0, str_mem
+        call    puts
+        jmp     shell
+
+do_uptime:
+        syscall SYS_MILLIS
+        li      r1, 1000
+        div     r0, r1
+        call    print_dec
+        li      r0, str_seconds
+        call    puts
+        jmp     shell
+
+do_rand:
+        syscall SYS_RAND
+        call    print_dec
+        call    nl
+        jmp     shell
+
+do_date:
+        li      r0, DATABUF
+        li      r1, 64
+        syscall SYS_DATE
+        li      r0, DATABUF
+        call    puts
+        call    nl
+        jmp     shell
+
+do_history:
+        li      r8, 0
+hist_loop:
+        mov     r0, r8
+        li      r1, DATABUF
+        li      r2, 128
+        syscall SYS_HIST
+        cmpi    r0, 0
+        jeq     hist_done
+        mov     r0, r8
+        call    print_dec
+        li      r0, str_two_spaces
+        call    puts
+        li      r0, DATABUF
+        call    puts
+        call    nl
+        addi    r8, 1
+        jmp     hist_loop
+hist_done:
+        cmpi    r8, 0
+        jne     shell
+        li      r0, str_no_history
+        call    puts
+        jmp     shell
+
+do_color:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     color_reset
+        li      r1, ctx_color
+        call    arg1_num
+        cmpi    r1, 0
+        jeq     color_need
+        syscall SYS_COLOR
+        jmp     shell
+color_need:
+        li      r0, usage_color
+        jmp     need_arg
+color_reset:
+        li      r0, 255
+        syscall SYS_COLOR
+        jmp     shell
+
+do_sleep:
+        li      r1, ctx_ms
+        call    arg1_num
+        cmpi    r1, 0
+        jeq     sleep_need
+        syscall SYS_SLEEP
+        jmp     shell
+sleep_need:
+        li      r0, usage_sleep
+        jmp     need_arg
+
+do_peek:
+        li      r1, ctx_addr
+        call    arg1_num
+        cmpi    r1, 0
+        jeq     peek_need
+        ld32    r0, [r0]
+        call    print_hex
+        call    nl
+        jmp     shell
+peek_need:
+        li      r0, usage_peek
+        jmp     need_arg
+
+do_poke:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     poke_need
+        ld32    r0, [r1+8]
+        cmpi    r0, 0
+        jeq     poke_need
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        call    is_num
+        cmpi    r0, 0
+        jeq     poke_bad1
+        li      r1, ARGV
+        ld32    r0, [r1+8]
+        call    is_num
+        cmpi    r0, 0
+        jeq     poke_bad2
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        call    parse_num
+        mov     r8, r0
+        li      r1, ARGV
+        ld32    r0, [r1+8]
+        call    parse_num
+        st32    [r8], r0
+        jmp     shell
+poke_need:
+        li      r0, usage_poke
+        jmp     need_arg
+poke_bad1:
+        li      r0, ctx_addr
+        jmp     bad_num1
+poke_bad2:
+        li      r0, ctx_value
+        jmp     bad_num2
+
+do_ls:
+        li      r8, 0                  ; index
+ls_loop:
+        mov     r0, r8
+        li      r1, DATABUF
+        li      r2, 64
+        syscall SYS_LIST
+        cmpi    r0, 0
+        jeq     ls_done
+        li      r0, DATABUF
+        call    strlen
+        mov     r9, r0
+        li      r0, 14                  ; bright cyan file names
+        syscall SYS_COLOR
+        li      r0, DATABUF
+        call    puts
+        li      r0, 7
+        syscall SYS_COLOR
+ls_pad:
+        cmpi    r9, 24
+        jge     ls_size
+        li      r0, 32
+        call    putc
+        addi    r9, 1
+        jmp     ls_pad
+ls_size:
+        li      r0, DATABUF
+        syscall SYS_SIZE
+        call    print_dec
+        call    nl
+        addi    r8, 1
+        jmp     ls_loop
+ls_done:
+        cmpi    r8, 0
+        jne     shell
+        li      r0, str_empty
+        call    puts
+        jmp     shell
+
+do_cat:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     cat_need
+        li      r1, 0                  ; read only
+        syscall SYS_OPEN
+        cmpi    r0, 0
+        jlt     fail_arg1
+        mov     r8, r0
+cat_loop:
+        mov     r0, r8
+        li      r1, DATABUF
+        li      r2, 512
+        syscall SYS_READ
+        cmpi    r0, 0
+        jle     cat_eof
+        mov     r2, r0
+        li      r0, 1                  ; stdout
+        li      r1, DATABUF
+        syscall SYS_WRITE
+        jmp     cat_loop
+cat_eof:
+        mov     r0, r8
+        syscall SYS_CLOSE
+        call    nl
+        jmp     shell
+cat_need:
+        li      r0, usage_cat
+        jmp     need_arg
+
+do_touch:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     touch_need
+        li      r1, 2                  ; append: create but do not truncate
+        syscall SYS_OPEN
+        cmpi    r0, 0
+        jlt     fail_arg1
+        syscall SYS_CLOSE
+        jmp     shell
+touch_need:
+        li      r0, usage_touch
+        jmp     need_arg
+
+do_rm:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     rm_need
+        syscall SYS_REMOVE
+        cmpi    r0, 0
+        jlt     fail_arg1
+        jmp     shell
+rm_need:
+        li      r0, usage_rm
+        jmp     need_arg
+
+do_stat:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     stat_need
+        push    r0
+        li      r0, 11
+        syscall SYS_COLOR
+        pop     r0
+        push    r0
+        call    puts
+        li      r0, 7
+        syscall SYS_COLOR
+        li      r0, str_colon
+        call    puts
+        pop     r0
+        syscall SYS_SIZE
+        cmpi    r0, 0
+        jlt     fail_arg1
+        call    print_dec
+        li      r0, str_bytes
+        call    puts
+        jmp     shell
+stat_need:
+        li      r0, usage_stat
+        jmp     need_arg
+
+do_write:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     wr_need
+        li      r1, 1                  ; write / truncate
+        syscall SYS_OPEN
+        cmpi    r0, 0
+        jlt     fail_arg1
+        mov     r8, r0
+        li      r0, str_wrhint
+        call    puts
+wr_loop:
+        li      r0, LINEBUF
+        li      r1, MAXLINE
+        syscall SYS_GETS
+        cmpi    r0, 0
+        jlt     wr_close
+        li      r0, LINEBUF
+        li      r1, str_dot
+        call    strcmp
+        cmpi    r0, 0
+        jeq     wr_close
+        li      r0, LINEBUF
+        call    strlen
+        mov     r2, r0
+        mov     r0, r8
+        li      r1, LINEBUF
+        syscall SYS_WRITE
+        mov     r0, r8
+        li      r1, str_nl
+        li      r2, 1
+        syscall SYS_WRITE
+        jmp     wr_loop
+wr_close:
+        mov     r0, r8
+        syscall SYS_CLOSE
+        jmp     shell
+wr_need:
+        li      r0, usage_write
+        jmp     need_arg
+
+copy_file:                              ; r0 = src, r1 = dst -> r0 = 0 ok / -1, r1 = bad path
+        push    r2
+        push    r3
+        push    r8
+        push    r9
+        mov     r2, r0                  ; source path
+        mov     r3, r1                  ; destination path
+        mov     r0, r2
+        li      r1, 0
+        syscall SYS_OPEN
+        cmpi    r0, 0
+        jlt     cf_src_err
+        mov     r8, r0
+        mov     r0, r3
+        li      r1, 1
+        syscall SYS_OPEN
+        cmpi    r0, 0
+        jlt     cf_dst_err
+        mov     r9, r0
+cf_loop:
+        mov     r0, r8
+        li      r1, DATABUF
+        li      r2, 512
+        syscall SYS_READ
+        cmpi    r0, 0
+        jle     cf_done
+        mov     r2, r0
+        mov     r0, r9
+        li      r1, DATABUF
+        syscall SYS_WRITE
+        jmp     cf_loop
+cf_done:
+        mov     r0, r8
+        syscall SYS_CLOSE
+        mov     r0, r9
+        syscall SYS_CLOSE
+        li      r0, 0
+        li      r1, 0
+        jmp     cf_ret
+cf_src_err:
+        li      r0, -1
+        mov     r1, r2
+        jmp     cf_ret
+cf_dst_err:
+        mov     r0, r8
+        syscall SYS_CLOSE
+        li      r0, -1
+        mov     r1, r3
+cf_ret:
+        pop     r9
+        pop     r8
+        pop     r3
+        pop     r2
+        ret
+
+do_cp:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     cp_need
+        ld32    r1, [r1+8]
+        cmpi    r1, 0
+        jeq     cp_need
+        call    copy_file
+        cmpi    r0, 0
+        jlt     file_err
+        jmp     shell
+cp_need:
+        li      r0, usage_cp
+        jmp     need_arg
+
+do_mv:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     mv_need
+        ld32    r1, [r1+8]
+        cmpi    r1, 0
+        jeq     mv_need
+        call    copy_file
+        cmpi    r0, 0
+        jlt     file_err
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        syscall SYS_REMOVE
+        cmpi    r0, 0
+        jlt     fail_arg1
+        jmp     shell
+mv_need:
+        li      r0, usage_mv
+        jmp     need_arg
+
+do_wc:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     wc_need
+        li      r1, 0
+        syscall SYS_OPEN
+        cmpi    r0, 0
+        jlt     fail_arg1
+        mov     r8, r0                  ; fd
+        li      r9, 0                   ; lines
+        li      r10, 0                  ; words
+        li      r11, 0                  ; bytes
+        li      r12, 0                  ; inside a word
+wc_loop:
+        mov     r0, r8
+        li      r1, DATABUF
+        li      r2, 512
+        syscall SYS_READ
+        cmpi    r0, 0
+        jle     wc_done
+        mov     r13, r0                 ; bytes in this chunk
+        li      r14, DATABUF
+wc_byte:
+        ld8     r1, [r14]
+        addi    r11, 1
+        cmpi    r1, 10
+        jne     wc_notnl
+        addi    r9, 1
+        li      r12, 0
+        jmp     wc_next
+wc_notnl:
+        cmpi    r1, 32
+        jeq     wc_space
+        cmpi    r1, 9
+        jeq     wc_space
+        cmpi    r1, 13
+        jeq     wc_space
+        li      r12, 1
+        jmp     wc_next
+wc_space:
+        cmpi    r12, 0
+        jeq     wc_next
+        addi    r10, 1
+        li      r12, 0
+wc_next:
+        addi    r14, 1
+        subi    r13, 1
+        cmpi    r13, 0
+        jne     wc_byte
+        jmp     wc_loop
+wc_done:
+        cmpi    r12, 0
+        jeq     wc_print
+        addi    r10, 1
+wc_print:
+        mov     r0, r8
+        syscall SYS_CLOSE
+        mov     r0, r9
+        call    print_dec
+        li      r0, 32
+        call    putc
+        mov     r0, r10
+        call    print_dec
+        li      r0, 32
+        call    putc
+        mov     r0, r11
+        call    print_dec
+        call    nl
+        jmp     shell
+wc_need:
+        li      r0, usage_wc
+        jmp     need_arg
+
+do_head:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     head_need
+        li      r8, 10                  ; default line count
+        li      r1, ARGV
+        ld32    r0, [r1+8]
+        cmpi    r0, 0
+        jeq     head_open
+        call    is_num
+        cmpi    r0, 0
+        jeq     head_badnum
+        li      r1, ARGV
+        ld32    r0, [r1+8]
+        call    parse_num
+        mov     r8, r0
+head_open:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        li      r1, 0
+        syscall SYS_OPEN
+        cmpi    r0, 0
+        jlt     fail_arg1
+        mov     r9, r0                  ; fd
+        li      r10, 0                  ; lines printed
+head_loop:
+        cmpi    r8, 0
+        jeq     head_close
+        mov     r0, r9
+        li      r1, DATABUF
+        li      r2, 512
+        syscall SYS_READ
+        cmpi    r0, 0
+        jle     head_close
+        mov     r11, r0
+        li      r12, DATABUF
+head_byte:
+        ld8     r1, [r12]
+        mov     r0, r1
+        call    putc
+        cmpi    r1, 10
+        jne     head_next
+        addi    r10, 1
+        cmp     r10, r8
+        jge     head_close
+head_next:
+        addi    r12, 1
+        subi    r11, 1
+        cmpi    r11, 0
+        jne     head_byte
+        jmp     head_loop
+head_close:
+        mov     r0, r9
+        syscall SYS_CLOSE
+        jmp     shell
+head_need:
+        li      r0, usage_head
+        jmp     need_arg
+head_badnum:
+        li      r0, ctx_count
+        jmp     bad_num2
+
+do_grep:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     grep_need
+        ld32    r0, [r1+8]
+        cmpi    r0, 0
+        jeq     grep_need
+        li      r1, 0
+        syscall SYS_OPEN
+        cmpi    r0, 0
+        jlt     fail_arg2
+        mov     r8, r0                  ; fd
+        li      r9, LINE2               ; line cursor
+        li      r10, 0                  ; line length
+        li      r11, 0                  ; matches
+grep_loop:
+        mov     r0, r8
+        li      r1, DATABUF
+        li      r2, 512
+        syscall SYS_READ
+        cmpi    r0, 0
+        jle     grep_eof
+        mov     r12, r0
+        li      r13, DATABUF
+grep_byte:
+        ld8     r1, [r13]
+        cmpi    r1, 10
+        jeq     grep_line
+        cmpi    r10, 255
+        jge     grep_skip
+        st8     [r9], r1
+        addi    r9, 1
+        addi    r10, 1
+grep_skip:
+        addi    r13, 1
+        subi    r12, 1
+        cmpi    r12, 0
+        jne     grep_byte
+        jmp     grep_loop
+grep_line:
+        li      r1, 0
+        st8     [r9], r1
+        li      r0, LINE2
+        li      r1, ARGV
+        ld32    r1, [r1+4]
+        call    strstr
+        cmpi    r0, 0
+        jeq     grep_nomatch
+        li      r0, LINE2
+        call    puts
+        call    nl
+        addi    r11, 1
+grep_nomatch:
+        li      r9, LINE2
+        li      r10, 0
+        jmp     grep_skip
+grep_eof:
+        cmpi    r10, 0
+        jeq     grep_close
+        li      r1, 0
+        st8     [r9], r1
+        li      r0, LINE2
+        li      r1, ARGV
+        ld32    r1, [r1+4]
+        call    strstr
+        cmpi    r0, 0
+        jeq     grep_close
+        li      r0, LINE2
+        call    puts
+        call    nl
+        addi    r11, 1
+grep_close:
+        mov     r0, r8
+        syscall SYS_CLOSE
+        cmpi    r11, 0
+        jne     shell
+        li      r0, str_nomatch
+        call    puts
+        jmp     shell
+grep_need:
+        li      r0, usage_grep
+        jmp     need_arg
+
+do_hexdump:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     hd_need
+        li      r1, 0
+        syscall SYS_OPEN
+        cmpi    r0, 0
+        jlt     fail_arg1
+        mov     r8, r0                  ; fd
+        li      r9, 0                   ; offset
+hd_loop:
+        mov     r0, r8
+        li      r1, DATABUF
+        li      r2, 16
+        syscall SYS_READ
+        cmpi    r0, 0
+        jle     hd_done
+        mov     r10, r0                 ; bytes read
+        mov     r0, r9
+        call    print_hex
+        li      r0, str_two_spaces
+        call    puts
+        li      r11, DATABUF
+        mov     r12, r10
+hd_hex:
+        ld8     r0, [r11]
+        call    print_hex2
+        li      r0, 32
+        call    putc
+        addi    r11, 1
+        subi    r12, 1
+        cmpi    r12, 0
+        jne     hd_hex
+        ; pad the line when the file ends inside it
+        mov     r12, r10
+hd_pad:
+        cmpi    r12, 16
+        jge     hd_text
+        li      r0, str_three_spaces
+        call    puts
+        addi    r12, 1
+        jmp     hd_pad
+hd_text:
+        li      r0, str_bar
+        call    puts
+        li      r11, DATABUF
+        mov     r12, r10
+hd_chr:
+        ld8     r0, [r11]
+        cmpi    r0, 32
+        jlt     hd_dot
+        cmpi    r0, 127
+        jge     hd_dot
+        call    putc
+        jmp     hd_chrnext
+hd_dot:
+        li      r0, 46
+        call    putc
+hd_chrnext:
+        addi    r11, 1
+        subi    r12, 1
+        cmpi    r12, 0
+        jne     hd_chr
+        li      r0, str_bar2
+        call    puts
+        call    nl
+        add     r9, r10
+        jmp     hd_loop
+hd_done:
+        mov     r0, r8
+        syscall SYS_CLOSE
+        jmp     shell
+hd_need:
+        li      r0, usage_hexdump
+        jmp     need_arg
+
+do_calc:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     calc_need
+        ld32    r0, [r1+8]
+        cmpi    r0, 0
+        jeq     calc_need
+        ld32    r0, [r1+12]
+        cmpi    r0, 0
+        jeq     calc_need
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        call    is_num
+        cmpi    r0, 0
+        jeq     calc_bad1
+        li      r1, ARGV
+        ld32    r0, [r1+12]
+        call    is_num
+        cmpi    r0, 0
+        jeq     calc_bad3
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        call    parse_num
+        mov     r8, r0
+        li      r1, ARGV
+        ld32    r0, [r1+12]
+        call    parse_num
+        mov     r9, r0
+        li      r1, ARGV
+        ld32    r0, [r1+8]
+        ld8     r10, [r0]
+        cmpi    r10, 43                 ; '+'
+        jeq     calc_add
+        cmpi    r10, 45                 ; '-'
+        jeq     calc_sub
+        cmpi    r10, 42                 ; '*'
+        jeq     calc_mul
+        cmpi    r10, 47                 ; '/'
+        jeq     calc_div
+        cmpi    r10, 37                 ; '%'
+        jeq     calc_mod
+        li      r0, str_badop
+        li      r1, usage_calc
+        jmp     usage_err
+calc_add:
+        add     r8, r9
+        jmp     calc_print
+calc_sub:
+        sub     r8, r9
+        jmp     calc_print
+calc_mul:
+        mul     r8, r9
+        jmp     calc_print
+calc_div:
+        cmpi    r9, 0
+        jeq     calc_zero
+        div     r8, r9
+        jmp     calc_print
+calc_mod:
+        cmpi    r9, 0
+        jeq     calc_zero
+        mod     r8, r9
+        jmp     calc_print
+calc_zero:
+        li      r0, str_divzero
+        li      r1, usage_calc
+        jmp     usage_err
+calc_print:
+        mov     r0, r8
+        call    print_dec
+        call    nl
+        jmp     shell
+calc_need:
+        li      r0, usage_calc
+        jmp     need_arg
+calc_bad1:
+        li      r0, ctx_value
+        jmp     bad_num1
+calc_bad3:
+        li      r0, ctx_value
+        jmp     bad_num3
+
+do_dump:
+        li      r1, ctx_addr
+        call    arg1_num
+        cmpi    r1, 0
+        jeq     dump_need
+        mov     r8, r0                  ; address
+        li      r9, 64                  ; length
+        li      r1, ARGV
+        ld32    r0, [r1+8]
+        cmpi    r0, 0
+        jeq     dump_go
+        call    is_num
+        cmpi    r0, 0
+        jeq     dump_badnum
+        li      r1, ARGV
+        ld32    r0, [r1+8]
+        call    parse_num
+        mov     r9, r0
+dump_go:
+        cmpi    r8, 0x40
+        jlt     dump_range
+        mov     r0, r8
+        add     r0, r9
+        cmpi    r0, 0x800000
+        jgt     dump_range
+        li      r10, 0                  ; offset
+dump_line:
+        cmp     r10, r9
+        jge     dump_done
+        mov     r0, r8
+        add     r0, r10
+        call    print_hex
+        li      r0, str_two_spaces
+        call    puts
+        li      r11, 0
+dump_hex:
+        cmpi    r11, 16
+        jge     dump_ascii
+        mov     r0, r10
+        add     r0, r11
+        cmp     r0, r9
+        jge     dump_pad
+        mov     r1, r8
+        add     r1, r0
+        ld8     r0, [r1]
+        call    print_hex2
+        li      r0, 32
+        call    putc
+        jmp     dump_hexnext
+dump_pad:
+        li      r0, str_three_spaces
+        call    puts
+dump_hexnext:
+        addi    r11, 1
+        jmp     dump_hex
+dump_ascii:
+        li      r0, str_bar
+        call    puts
+        li      r11, 0
+dump_chr:
+        cmpi    r11, 16
+        jge     dump_endline
+        mov     r0, r10
+        add     r0, r11
+        cmp     r0, r9
+        jge     dump_endline
+        mov     r1, r8
+        add     r1, r0
+        ld8     r0, [r1]
+        cmpi    r0, 32
+        jlt     dump_dot
+        cmpi    r0, 127
+        jge     dump_dot
+        call    putc
+        jmp     dump_chrnext
+dump_dot:
+        li      r0, 46
+        call    putc
+dump_chrnext:
+        addi    r11, 1
+        jmp     dump_chr
+dump_endline:
+        li      r0, str_bar2
+        call    puts
+        call    nl
+        addi    r10, 16
+        jmp     dump_line
+dump_done:
+        jmp     shell
+dump_need:
+        li      r0, usage_dump
+        jmp     need_arg
+dump_badnum:
+        li      r0, ctx_count
+        jmp     bad_num2
+dump_range:
+        li      r0, str_range
+        li      r1, usage_dump
+        jmp     usage_err
+
+do_exec:
+        li      r1, ARGV
+        ld32    r0, [r1+4]
+        cmpi    r0, 0
+        jeq     exec_need
+        push    r0
+        syscall SYS_EXEC
+        pop     r8                      ; path
+        cmpi    r1, 0
+        jlt     exec_err
+        cmpi    r0, 0
+        jeq     exec_ok
+        push    r0                      ; keep the code across the puts call
+        li      r0, str_exitcode
+        call    puts
+        pop     r0
+        call    print_dec
+        call    nl
+exec_ok:
+        jmp     shell
+exec_err:
+        mov     r1, r8
+        li      r2, 0
+        li      r0, DIAG_EXEC
+        syscall SYS_DIAG
+        jmp     shell
+exec_need:
+        li      r0, usage_exec
+        jmp     need_arg
+
+do_mon:
+        syscall SYS_MONITOR
+        jmp     shell
+
+do_reboot:
+        syscall SYS_CLEAR
+        jmp     start
+
+do_halt:
+        li      r0, str_halt
+        call    puts
+        li      r0, 0
+        syscall SYS_EXIT
+        jmp     shell
+
+; ===================================================================
+;  command table:  name pointer, handler pointer
+; ===================================================================
+cmdtable:
+        .word   cmd_help,    do_help
+        .word   cmd_qmark,   do_help
+        .word   cmd_echo,    do_echo
+        .word   cmd_ver,     do_ver
+        .word   cmd_clear,   do_clear
+        .word   cmd_cls,     do_clear
+        .word   cmd_banner,  do_banner
+        .word   cmd_mem,     do_mem
+        .word   cmd_sysinfo, do_sysinfo
+        .word   cmd_uptime,  do_uptime
+        .word   cmd_rand,    do_rand
+        .word   cmd_date,    do_date
+        .word   cmd_history, do_history
+        .word   cmd_color,   do_color
+        .word   cmd_sleep,   do_sleep
+        .word   cmd_peek,    do_peek
+        .word   cmd_poke,    do_poke
+        .word   cmd_dump,    do_dump
+        .word   cmd_calc,    do_calc
+        .word   cmd_ls,      do_ls
+        .word   cmd_dir,     do_ls
+        .word   cmd_cat,     do_cat
+        .word   cmd_touch,   do_touch
+        .word   cmd_rm,      do_rm
+        .word   cmd_stat,    do_stat
+        .word   cmd_write,   do_write
+        .word   cmd_cp,      do_cp
+        .word   cmd_mv,      do_mv
+        .word   cmd_wc,      do_wc
+        .word   cmd_head,    do_head
+        .word   cmd_grep,    do_grep
+        .word   cmd_hexdump, do_hexdump
+        .word   cmd_exec,    do_exec
+        .word   cmd_mon,     do_mon
+        .word   cmd_reboot,  do_reboot
+        .word   cmd_halt,    do_halt
+        .word   cmd_exit,    do_halt
+        .word   cmd_quit,    do_halt
+        .word   0, 0
+
+; ===================================================================
+;  command list handed to the host (TAB completion + suggestions)
+;  a trailing '*' marks a command whose arguments are file names
+; ===================================================================
+cmdlist:
+        .ascii  "help\n?\necho\nver\nbanner\nclear\ncls\nmem\nsysinfo\nuptime\n"
+        .ascii  "rand\ndate\nhistory\ncolor\nsleep\npeek\npoke\ndump\ncalc\n"
+        .ascii  "ls\ndir\ncat*\ntouch*\nrm*\nstat*\nwrite*\ncp*\nmv*\nwc*\n"
+        .ascii  "head*\ngrep\ngrep#2*\nhexdump*\nexec*\nmon\nreboot\nhalt\nexit\nquit\n"
+        .asciz  ""
+
+; ===================================================================
+;  strings
+; ===================================================================
+str_prompt:     .asciz "ShowCool$ "
+str_exitcode:   .asciz "exit code "
+str_nl:         .asciz "\n"
+str_dot:        .asciz "."
+str_halt:       .asciz "system halted.\n"
+str_panic:      .asciz "\n!! kernel panic: exception "
+str_lparen:     .asciz " ("
+str_rparen:     .asciz ")\n"
+str_unknown_exc:.asciz "unknown"
+str_at:         .asciz "   pc="
+str_addr:       .asciz "  addr="
+str_panic_hint: .asciz "   the faulting program was stopped; the shell is still alive\n   use 'mon' then 'dis' in the monitor to look at the code\n"
+str_seconds:    .asciz " s\n"
+str_uptime_label:.asciz "uptime: "
+str_two_spaces: .asciz "  "
+str_three_spaces:.asciz "   "
+str_bar:        .asciz " |"
+str_bar2:       .asciz "|"
+str_colon:      .asciz ": "
+str_bytes:      .asciz " bytes\n"
+str_empty:      .asciz "(the disk is empty)\n"
+str_nomatch:    .asciz "no match\n"
+str_no_history: .asciz "(no history yet)\n"
+str_badop:      .asciz "unknown operator (use + - * / %)"
+str_divzero:    .asciz "division by zero"
+str_range:      .asciz "the range is outside the 8 MB of RAM"
+str_wrhint:     .asciz "enter text, finish with a single '.' on its own line\n"
+
+ctx_addr:       .asciz "used as a memory address"
+ctx_value:      .asciz "used as a value"
+ctx_ms:         .asciz "used as a duration in milliseconds"
+ctx_count:      .asciz "used as a count"
+ctx_color:      .asciz "used as a colour number (0..15)"
+
+usage_cat:      .asciz "cat <file>"
+usage_touch:    .asciz "touch <file>"
+usage_write:    .asciz "write <file>"
+usage_cp:       .asciz "cp <src> <dst>"
+usage_mv:       .asciz "mv <src> <dst>"
+usage_rm:       .asciz "rm <file>"
+usage_stat:     .asciz "stat <file>"
+usage_wc:       .asciz "wc <file>"
+usage_head:     .asciz "head <file> [lines]"
+usage_grep:     .asciz "grep <text> <file>"
+usage_hexdump:  .asciz "hexdump <file>"
+usage_exec:     .asciz "exec <image.bin>"
+usage_peek:     .asciz "peek <addr>"
+usage_poke:     .asciz "poke <addr> <value>"
+usage_color:    .asciz "color <0-15>"
+usage_sleep:    .asciz "sleep <milliseconds>"
+usage_calc:     .asciz "calc <a> <op> <b>   (op is one of + - * / %)"
+usage_dump:     .asciz "dump <addr> [length]"
+
+exc_names:
+        .word   exc_n0, exc_n1, exc_n2, exc_n3
+exc_n0:         .asciz "divide by zero"
+exc_n1:         .asciz "invalid instruction"
+exc_n2:         .asciz "memory fault"
+exc_n3:         .asciz "stack overflow"
+
+str_help:
+        .ascii  "ShowCool shell - InFact OS commands\n"
+        .ascii  "  help                 this text\n"
+        .ascii  "  echo <text>          print text\n"
+        .ascii  "  ver                  version information\n"
+        .ascii  "  sysinfo              version, uptime and memory map\n"
+        .ascii  "  banner               print the boot banner\n"
+        .ascii  "  clear | cls          clear the screen\n"
+        .ascii  "  ls | dir             list files on the disk\n"
+        .ascii  "  cat <file>           print a file\n"
+        .ascii  "  head <file> [n]      print the first n lines (default 10)\n"
+        .ascii  "  grep <text> <file>   print the lines that contain text\n"
+        .ascii  "  wc <file>            count lines, words and bytes\n"
+        .ascii  "  hexdump <file>       hex dump a file\n"
+        .ascii  "  stat <file>          show the size of a file\n"
+        .ascii  "  touch <file>         create an empty file\n"
+        .ascii  "  write <file>         write text to a file ('.' ends)\n"
+        .ascii  "  cp <src> <dst>       copy a file\n"
+        .ascii  "  mv <src> <dst>       move a file\n"
+        .ascii  "  rm <file>            delete a file\n"
+        .ascii  "  exec <image>         run an InFact program image\n"
+        .ascii  "  mem                  show the memory map\n"
+        .ascii  "  dump <addr> [len]    hex dump memory\n"
+        .ascii  "  peek <addr>          read a 32-bit word\n"
+        .ascii  "  poke <addr> <value>  write a 32-bit word\n"
+        .ascii  "  calc <a> <op> <b>    arithmetic (+ - * / %)\n"
+        .ascii  "  uptime               seconds since boot\n"
+        .ascii  "  date                 wall clock time\n"
+        .ascii  "  sleep <ms>           pause for a while\n"
+        .ascii  "  rand                 random number\n"
+        .ascii  "  history              command history\n"
+        .ascii  "  color <0-15>         set the text colour\n"
+        .ascii  "  mon                  drop into the ShowCool monitor\n"
+        .ascii  "  reboot               restart the kernel\n"
+        .asciz  "  halt | exit | quit   stop the machine\n"
+
+str_ver:
+        .asciz  "InFact OS 1.1  /  ShowCool shell 1.1  /  32-bit InFact VM\n"
+
+str_mem:
+        .ascii  "memory map\n"
+        .ascii  "  0x00000040  interrupt vectors\n"
+        .ascii  "  0x00000080  system info block\n"
+        .ascii  "  0x00001000  kernel\n"
+        .ascii  "  0x00040000  user programs\n"
+        .ascii  "  0x00080000  kernel scratch\n"
+        .ascii  "  0x00100000  heap\n"
+        .asciz  "  0x00400000  stack limit (stack top 0x00800000)\n"
+
+str_banner:
+        .ascii  "+----------------------------------------------+\n"
+        .ascii  "|   InFact OS 1.1   //   ShowCool shell        |\n"
+        .ascii  "+----------------------------------------------+\n"
+        .asciz  "  type 'help' for commands, TAB completes them\n"
+
+cmd_help:       .asciz "help"
+cmd_qmark:      .asciz "?"
+cmd_echo:       .asciz "echo"
+cmd_ver:        .asciz "ver"
+cmd_clear:      .asciz "clear"
+cmd_cls:        .asciz "cls"
+cmd_banner:     .asciz "banner"
+cmd_mem:        .asciz "mem"
+cmd_sysinfo:    .asciz "sysinfo"
+cmd_uptime:     .asciz "uptime"
+cmd_rand:       .asciz "rand"
+cmd_date:       .asciz "date"
+cmd_history:    .asciz "history"
+cmd_color:      .asciz "color"
+cmd_sleep:      .asciz "sleep"
+cmd_peek:       .asciz "peek"
+cmd_poke:       .asciz "poke"
+cmd_dump:       .asciz "dump"
+cmd_calc:       .asciz "calc"
+cmd_ls:         .asciz "ls"
+cmd_dir:        .asciz "dir"
+cmd_cat:        .asciz "cat"
+cmd_touch:      .asciz "touch"
+cmd_rm:         .asciz "rm"
+cmd_stat:       .asciz "stat"
+cmd_write:      .asciz "write"
+cmd_cp:         .asciz "cp"
+cmd_mv:         .asciz "mv"
+cmd_wc:         .asciz "wc"
+cmd_head:       .asciz "head"
+cmd_grep:       .asciz "grep"
+cmd_hexdump:    .asciz "hexdump"
+cmd_exec:       .asciz "exec"
+cmd_mon:        .asciz "mon"
+cmd_reboot:     .asciz "reboot"
+cmd_halt:       .asciz "halt"
+cmd_exit:       .asciz "exit"
+cmd_quit:       .asciz "quit"

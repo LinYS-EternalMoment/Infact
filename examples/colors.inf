@@ -1,0 +1,32 @@
+; -------------------------------------------------------------------
+;  colors.inf - walk through all 16 console colours
+; -------------------------------------------------------------------
+        .org    0x40000
+        .entry  start
+
+        .equ    SYS_PUTS,  2
+        .equ    SYS_PUTN,  9
+        .equ    SYS_COLOR, 10
+
+start:
+        li      r8, 0
+
+color_loop:
+        mov     r0, r8
+        syscall SYS_COLOR
+        mov     r0, r8
+        li      r1, 10
+        syscall SYS_PUTN
+        li      r0, text
+        syscall SYS_PUTS
+
+        addi    r8, 1
+        cmpi    r8, 16
+        jlt     color_loop
+
+        li      r0, 255                 ; reset
+        syscall SYS_COLOR
+        li      r0, 0
+        ret
+
+text:   .asciz  "  InFact colour test  0123456789\n"

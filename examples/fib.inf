@@ -1,0 +1,33 @@
+; -------------------------------------------------------------------
+;  fib.inf - print the first 12 Fibonacci numbers
+; -------------------------------------------------------------------
+        .org    0x40000
+        .entry  start
+
+        .equ    SYS_PUTC, 1
+        .equ    SYS_PUTN, 9
+
+start:
+        li      r8, 0                   ; a
+        li      r9, 1                   ; b
+        li      r10, 12                 ; how many numbers
+
+fib_loop:
+        mov     r0, r8
+        li      r1, 10                  ; base 10
+        syscall SYS_PUTN
+        li      r0, 32                  ; space
+        syscall SYS_PUTC
+
+        mov     r11, r8                 ; tmp = a
+        add     r8, r9                  ; a = a + b
+        mov     r9, r11                 ; b = tmp
+
+        subi    r10, 1
+        cmpi    r10, 0
+        jne     fib_loop
+
+        li      r0, 10
+        syscall SYS_PUTC
+        li      r0, 0
+        ret

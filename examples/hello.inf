@@ -1,0 +1,23 @@
+; -------------------------------------------------------------------
+;  hello.inf - the smallest useful InFact program
+;  build:  showcool --asm examples/hello.inf disk/hello.bin
+;  run:    ShowCool$ exec hello.bin
+; -------------------------------------------------------------------
+        .org    0x40000                 ; user programs load at USER_BASE
+        .entry  start
+
+        .equ    SYS_PUTS,  2
+        .equ    SYS_COLOR, 10
+
+start:
+        li      r0, 11                  ; bright cyan
+        syscall SYS_COLOR
+        li      r0, msg
+        syscall SYS_PUTS
+        li      r0, 15
+        syscall SYS_COLOR
+
+        li      r0, 0                   ; exit code
+        ret                             ; return to the shell
+
+msg:    .asciz  "hello from an InFact program\n"
